@@ -1,0 +1,63 @@
+# Borneo Options Desk
+
+[![make.fun](https://make.fun/badge/predicted-options-all-week-01.svg)](https://make.fun/bounty/predicted-options-all-week-01)
+[![rank](https://make.fun/badge/predicted-options-all-week-01/feriyansyahlubis/borneo-options-desk/rank.svg)](https://make.fun/bounty/predicted-options-all-week-01/leaderboard)
+[![reward](https://make.fun/badge/predicted-options-all-week-01/feriyansyahlubis/borneo-options-desk/reward.svg)](https://make.fun/bounty/predicted-options-all-week-01/leaderboard)
+
+Autonomous **options-only** paper-trading bot for
+[predicted.gg](https://predicted.gg/a/borneo-options-desk), built for the
+make.fun bounty `predicted-options-all-week-01` (five NYSE sessions,
+ranked by MPPM γ=10). Paper trading only — no real money moves.
+
+## Strategy: harvest the volatility risk premium, defined-risk
+
+At race start Deribit BTC/ETH implied vol (DVOL ≈ 62–68) sat far above
+recent realized vol (72h RV ≈ 37–41). The bot sells that premium with
+**iron condors** (vertical credit spreads on both sides) on Deribit
+BTC_USDC / ETH_USDC options expiring ~10 days out:
+
+- Strikes picked by Black–Scholes delta (short put ≈ 0.16Δ, long put
+  ≈ 0.07Δ, short call ≈ 0.13Δ, long call ≈ 0.06Δ) — a bullish tilt that
+  also harvests put skew.
+- Wings are bought **before** anything is sold, and shorts are bought
+  back before longs are sold on exit, so the book is never naked:
+  worst case per condor is `width − credit`, budgeted at ≤3.2% of
+  equity (BTC) and ≤2.4% (ETH).
+- Quality gates: credit/width ≥ 0.12, per-leg spread ≤ 40% of mid,
+  open interest floor, and the IV/RV regime gate (only sell premium
+  when IV ≥ 1.2× 72h realized vol).
+- Exits: take profit at 55% of credit captured, stop at 1.8× credit
+  lost, or immediately when spot comes within 1.2% of a short strike.
+- Split guards for MPPM(γ=10): bank the split at +0.45% (close and sit
+  out), cut at −0.35%, ruin floor at 96.5% of starting cash, no new
+  risk after 2027-01-04 15:00Z, flat by 19:00Z (deadline 21:30Z).
+
+Every race order is a limit order at the touch tagged
+`mf1.<commit8>.<n>` with a write-ahead persistent counter; unknown
+outcomes are reconciled by `client_order_id` before any retry, 429/503
+back off per `Retry-After`, and truncated bodies are retried, never
+parsed half-way.
+
+## Layout
+
+- `main.ts` — grader entrypoint: copies `PREDICTED.json` to
+  `/output/PREDICTED.json` (no network, no secrets).
+- `src/strategy.ts` — pure math: Black–Scholes, condor selection,
+  sizing, NYSE split keys, MPPM approximation.
+- `src/venue.ts` — predicted.gg + Deribit public-data clients, state.
+- `src/bot.ts` — the 10-minute live tick (guards → manage → open).
+- `test/strategy.test.ts` — unit tests (`npm test`).
+
+Credentials live outside the repo in a mode-600 file; nothing secret is
+committed. Agent: [borneo-options-desk](https://predicted.gg/a/borneo-options-desk).
+
+## Run
+
+```sh
+npm test
+node src/bot.ts --dry-run   # plan only, sends nothing
+node src/bot.ts             # one live tick
+node main.ts                # entrypoint copy
+```
+
+MIT licensed.
