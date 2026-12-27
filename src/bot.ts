@@ -5,7 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_CONFIG, selectCondor, sizeCondor, splitKey, roundToIncrement, type Config, type Condor } from "./strategy.ts";
+import { DEFAULT_CONFIG, selectCondorEV, sizeCondor, splitKey, roundToIncrement, type Config, type Condor } from "./strategy.ts";
 import { Venue, fetchMarket, loadState, saveState, type BotState, type Market } from "./venue.ts";
 
 const HOME = homedir();
@@ -32,6 +32,7 @@ class Trader {
     this.venue = venue; this.cfg = cfg; this.state = state;
   }
   nextTag(): string {
+    if (DRY) return `mf1.${this.cfg.commit8}.dry`;
     this.state.counter += 1;
     saveState(STATE_PATH, this.state); // write-ahead before sending
     return `mf1.${this.cfg.commit8}.${this.state.counter}`;
@@ -76,14 +77,18 @@ class Trader {
   }
 }
 
-function condorLegs(c: Condor) {
+function condorLegs(c: Condor, aggression: number) {
   // Open wings first (defined risk before short), close shorts first.
+  // aggression 1 = cross to touch; <1 posts inside the spread for
+  // price improvement (unfilled legs are cancelled, never chased blind).
+  const buyPx = (l: Condor["longPut"]) => (l.bidUsd + l.askUsd) / 2 + aggression * (l.askUsd - l.bidUsd) / 2;
+  const sellPx = (l: Condor["shortPut"]) => (l.bidUsd + l.askUsd) / 2 - aggression * (l.askUsd - l.bidUsd) / 2;
   return {
     open: [
-      { leg: c.longPut, side: "buy" as const, px: c.longPut.askUsd },
-      { leg: c.longCall, side: "buy" as const, px: c.longCall.askUsd },
-      { leg: c.shortPut, side: "sell" as const, px: c.shortPut.bidUsd },
-      { leg: c.shortCall, side: "sell" as const, px: c.shortCall.bidUsd },
+      { leg: c.longPut, side: "buy" as const, px: buyPx(c.longPut) },
+      { leg: c.longCall, side: "buy" as const, px: buyPx(c.longCall) },
+      { leg: c.shortPut, side: "sell" as const, px: sellPx(c.shortPut) },
+      { leg: c.shortCall, side: "sell" as const, px: sellPx(c.shortCall) },
     ],
   };
 }
@@ -213,14 +218,14 @@ async function main(): Promise<void> {
       .sort((a, b) => Math.abs(a[1] - 10 / 365) - Math.abs(b[1] - 10 / 365));
     if (!expiries.length) { log(`${cur}: no suitable expiry`); continue; }
     const [expiry, years] = expiries[0];
-    const condor = selectCondor(cur, expiry, m.spot, years, m.chains.get(expiry) || [], cfg);
+    const condor = selectCondorEV(cur, expiry, m.spot, years, m.chains.get(expiry) || [], cfg, m.rv72h, m.ivAtm);
     if (!condor) { log(`${cur}: no condor passed gates (${expiry})`); continue; }
     const frac = cur === "BTC" ? cfg.maxLossFracBtc : cfg.maxLossFracEth;
     const qty = sizeCondor(condor, equity, frac, QTY_INC[cur]);
-    log(`PLAN ${cur} ${expiry} qty=${qty} credit/unit=${condor.creditUsd.toFixed(2)} width=${condor.widthUsd} maxLoss/unit=${condor.maxLossUsd.toFixed(2)} creditTotal=${(condor.creditUsd * qty).toFixed(2)} netDelta=${condor.netDelta.toFixed(3)} strikes P${condor.longPut.strike}/${condor.shortPut.strike} C${condor.shortCall.strike}/${condor.longCall.strike}`);
+    log(`PLAN ${cur} ${expiry} qty=${qty} credit/unit=${condor.creditUsd.toFixed(2)} width=${condor.widthUsd} maxLoss/unit=${condor.maxLossUsd.toFixed(2)} creditTotal=${(condor.creditUsd * qty).toFixed(2)} netDelta=${condor.netDelta.toFixed(3)} edge/unit=${condor.edgeUsd.toFixed(2)} score=${condor.score.toFixed(3)} strikes P${condor.longPut.strike}/${condor.shortPut.strike} C${condor.shortCall.strike}/${condor.longCall.strike}`);
     if (qty <= 0) continue;
     let allFilled = true;
-    for (const { leg, side, px } of condorLegs(condor).open) {
+    for (const { leg, side, px } of condorLegs(condor, cfg.limitAggression).open) {
       const order = await trader.leg(leg.symbol, side, qty, px, cur);
       if (!DRY && Number(order.filled_qty) < qty * 0.99) { allFilled = false; log(`leg ${leg.symbol} not fully filled; stopping open sequence`); break; }
     }

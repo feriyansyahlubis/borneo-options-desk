@@ -64,6 +64,7 @@ export interface Config {
   deadline: string;
   enabled: boolean;
   commit8: string;
+  limitAggression: number; // 1 = at touch, 0 = at mid (price improvement probe)
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -88,6 +89,7 @@ export const DEFAULT_CONFIG: Config = {
   deadline: "2027-01-04T21:30:00Z",
   enabled: true,
   commit8: "",
+  limitAggression: 1,
 };
 
 // --- Black-Scholes (European, no rates: Deribit crypto options) ---
@@ -190,4 +192,72 @@ export function roundToIncrement(price: number, increment: number, dir: "up" | "
   const q = price / increment;
   const r = (dir === "up" ? Math.ceil(q - 1e-9) : Math.floor(q + 1e-9)) * increment;
   return Math.round(r * 1e6) / 1e6;
+}
+
+// --- Revision: expected-value condor selection ---
+// Fixed delta targets leave money on the table when the smile is steep:
+// a nearer short strike can pay far more credit per unit of max loss.
+// Enumerate candidate spreads and score each by
+//   edge = touch credit - fair value at scenario vol
+// where scenario vol blends realized vol up toward IV (conservative:
+// assume only part of the IV/RV gap is harvestable). Maximize
+// edge / maxLoss subject to delta, width and liquidity constraints.
+export function condorFairValue(c: Omit<Condor, "creditUsd" | "widthUsd" | "maxLossUsd" | "netDelta">,
+  spot: number, years: number, volScale: number): number {
+  const v = (leg: ChainLeg) => bsPrice(spot, leg.strike, years, Math.max(0.05, leg.iv * volScale), leg.type);
+  return v(c.shortPut) - v(c.longPut) + v(c.shortCall) - v(c.longCall);
+}
+
+export function selectCondorEV(
+  underlying: string, expiry: string, spot: number, yearsToExpiry: number,
+  chain: ChainLeg[], cfg: Config, rv: number, ivAtm: number,
+): (Condor & { edgeUsd: number; score: number }) | null {
+  const scenarioVol = Math.min(ivAtm, Math.max(rv * 1.15, ivAtm * 0.8));
+  const volScale = ivAtm > 0 ? scenarioVol / ivAtm : 0.85;
+  const liquid = (l: ChainLeg) => l.bidUsd > 0 && l.askUsd > l.bidUsd
+    && (l.askUsd - l.bidUsd) / ((l.bidUsd + l.askUsd) / 2) <= cfg.maxLegSpreadFrac
+    && l.openInterest >= cfg.minOpenInterest;
+  const puts = chain.filter((l) => l.type === "put" && l.strike < spot && liquid(l));
+  const calls = chain.filter((l) => l.type === "call" && l.strike > spot && liquid(l));
+  const delta = (l: ChainLeg) => Math.abs(bsDelta(spot, l.strike, yearsToExpiry, l.iv, l.type));
+  let best: (Condor & { edgeUsd: number; score: number }) | null = null;
+  for (const shortPut of puts) {
+    const dsp = delta(shortPut);
+    if (dsp < 0.09 || dsp > 0.25) continue;
+    for (const longPut of puts) {
+      if (longPut.strike >= shortPut.strike) continue;
+      const wPut = shortPut.strike - longPut.strike;
+      if (wPut < spot * 0.02 || wPut > spot * 0.07) continue;
+      for (const shortCall of calls) {
+        const dsc = delta(shortCall);
+        if (dsc < 0.07 || dsc > 0.22) continue;
+        for (const longCall of calls) {
+          if (longCall.strike <= shortCall.strike) continue;
+          const wCall = longCall.strike - shortCall.strike;
+          if (wCall < spot * 0.02 || wCall > spot * 0.07) continue;
+          const creditUsd = shortPut.bidUsd - longPut.askUsd + shortCall.bidUsd - longCall.askUsd;
+          const widthUsd = Math.max(wPut, wCall);
+          if (creditUsd <= 0 || creditUsd / widthUsd < Math.max(cfg.minCreditWidth, 0.14)) continue;
+          const base = { underlying, expiry, shortPut, longPut, shortCall, longCall };
+          const fair = condorFairValue(base, spot, yearsToExpiry, volScale);
+          // Reserve half the exit spread: closing crosses the touch again.
+          const exitSpread = 0.5 * ((shortPut.askUsd - shortPut.bidUsd) + (longPut.askUsd - longPut.bidUsd)
+            + (shortCall.askUsd - shortCall.bidUsd) + (longCall.askUsd - longCall.bidUsd));
+          const edgeUsd = creditUsd - fair - exitSpread;
+          const maxLossUsd = widthUsd - creditUsd;
+          if (edgeUsd <= 0 || maxLossUsd <= 0) continue;
+          const score = edgeUsd / maxLossUsd;
+          if (!best || score > best.score) {
+            const netDelta =
+              -bsDelta(spot, shortPut.strike, yearsToExpiry, shortPut.iv, "put")
+              + bsDelta(spot, longPut.strike, yearsToExpiry, longPut.iv, "put")
+              - bsDelta(spot, shortCall.strike, yearsToExpiry, shortCall.iv, "call")
+              + bsDelta(spot, longCall.strike, yearsToExpiry, longCall.iv, "call");
+            best = { ...base, creditUsd, widthUsd, maxLossUsd, netDelta, edgeUsd, score };
+          }
+        }
+      }
+    }
+  }
+  return best;
 }

@@ -16,9 +16,14 @@ recent realized vol (72h RV ≈ 37–41). The bot sells that premium with
 **iron condors** (vertical credit spreads on both sides) on Deribit
 BTC_USDC / ETH_USDC options expiring ~10 days out:
 
-- Strikes picked by Black–Scholes delta (short put ≈ 0.16Δ, long put
-  ≈ 0.07Δ, short call ≈ 0.13Δ, long call ≈ 0.06Δ) — a bullish tilt that
-  also harvests put skew.
+- Strikes picked by **expected value**, not fixed deltas: every candidate
+  spread is scored by `edge / maxLoss`, where
+  `edge = touch credit − fair value at scenario vol − exit-spread reserve`
+  and scenario vol blends 72h realized vol up toward IV (only part of the
+  IV/RV gap is assumed harvestable). On the live chain at build time this
+  lifted BTC credit from $504 to $870 per condor set at the same max-loss
+  budget versus fixed-delta selection. Short strikes stay inside
+  0.07–0.25Δ, wings 2–7% of spot.
 - Wings are bought **before** anything is sold, and shorts are bought
   back before longs are sold on exit, so the book is never naked:
   worst case per condor is `width − credit`, budgeted at ≤3.2% of

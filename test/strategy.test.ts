@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_CONFIG, bsDelta, bsPrice, selectCondor, sizeCondor, splitKey, mppmApprox, roundToIncrement, type ChainLeg } from "../src/strategy.ts";
+import { DEFAULT_CONFIG, bsDelta, bsPrice, selectCondor, selectCondorEV, sizeCondor, splitKey, mppmApprox, roundToIncrement, type ChainLeg } from "../src/strategy.ts";
 import { expiryDate } from "../src/venue.ts";
 
 test("bs delta/price sanity", () => {
@@ -58,4 +58,14 @@ test("rounding and expiry parsing", () => {
   assert.equal(roundToIncrement(767.3, 5, "up"), 770);
   assert.equal(roundToIncrement(14.37, 0.2, "down"), 14.2);
   assert.equal(expiryDate("8JAN27").toISOString(), "2027-01-08T08:00:00.000Z");
+});
+
+test("EV selection finds positive-edge condor when IV >> RV", () => {
+  const c = selectCondorEV("BTC", "8JAN27", 50000, 11 / 365, chain(50000), DEFAULT_CONFIG, 0.37, 0.60);
+  assert.ok(c);
+  assert.ok(c!.edgeUsd > 0 && c!.score > 0);
+  assert.ok(c!.creditUsd / c!.widthUsd >= 0.14);
+  // When realized vol meets IV there is no premium to harvest.
+  const none = selectCondorEV("BTC", "8JAN27", 50000, 11 / 365, chain(50000), DEFAULT_CONFIG, 0.75, 0.60);
+  assert.ok(!none || none.edgeUsd < c!.edgeUsd);
 });
