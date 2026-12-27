@@ -75,7 +75,7 @@ export const DEFAULT_CONFIG: Config = {
   shortCallDelta: 0.13,
   longCallDelta: 0.06,
   minCreditWidth: 0.12,
-  maxLegSpreadFrac: 0.4,
+  maxLegSpreadFrac: 0.095, // venue refuses option orders when spread >10% of mid
   minOpenInterest: 10,
   takeProfitFrac: 0.55,
   stopLossMultiple: 1.8,
@@ -163,7 +163,7 @@ export function selectCondor(
 export function sizeCondor(condor: Condor, equity: number, maxLossFrac: number, qtyIncrement: number): number {
   if (condor.maxLossUsd <= 0) return 0;
   const raw = (equity * maxLossFrac) / condor.maxLossUsd;
-  return Math.floor(raw / qtyIncrement) * qtyIncrement;
+  return Math.round(Math.floor(raw / qtyIncrement) * qtyIncrement * 1e6) / 1e6;
 }
 
 // --- NYSE split key: splits run close-to-close; EST close 21:00Z
@@ -212,7 +212,7 @@ export function selectCondorEV(
   underlying: string, expiry: string, spot: number, yearsToExpiry: number,
   chain: ChainLeg[], cfg: Config, rv: number, ivAtm: number,
 ): (Condor & { edgeUsd: number; score: number }) | null {
-  const scenarioVol = Math.min(ivAtm, Math.max(rv * 1.15, ivAtm * 0.8));
+  const scenarioVol = Math.min(ivAtm, rv * 1.25); // assume RV rises 25% toward IV
   const volScale = ivAtm > 0 ? scenarioVol / ivAtm : 0.85;
   const liquid = (l: ChainLeg) => l.bidUsd > 0 && l.askUsd > l.bidUsd
     && (l.askUsd - l.bidUsd) / ((l.bidUsd + l.askUsd) / 2) <= cfg.maxLegSpreadFrac
@@ -235,14 +235,23 @@ export function selectCondorEV(
           if (longCall.strike <= shortCall.strike) continue;
           const wCall = longCall.strike - shortCall.strike;
           if (wCall < spot * 0.02 || wCall > spot * 0.07) continue;
-          const creditUsd = shortPut.bidUsd - longPut.askUsd + shortCall.bidUsd - longCall.askUsd;
+          // Venue fill rules: buy pays ask, sell gets bid; spread >5% of
+          // mid pays 10% of spread beyond touch; Deribit fee 0.03% of coin
+          // value per fill capped at 12.5% of premium. Net all of it.
+          const penalty = (l: ChainLeg) => {
+            const mid = (l.bidUsd + l.askUsd) / 2;
+            return mid > 0 && (l.askUsd - l.bidUsd) / mid > 0.05 ? 0.1 * (l.askUsd - l.bidUsd) : 0;
+          };
+          const fee = (l: ChainLeg) => Math.min(0.0003 * spot, 0.125 * (l.bidUsd + l.askUsd) / 2);
+          const legs4 = [shortPut, longPut, shortCall, longCall];
+          const openCosts = legs4.reduce((a, l) => a + penalty(l) + fee(l), 0);
+          const creditUsd = shortPut.bidUsd - longPut.askUsd + shortCall.bidUsd - longCall.askUsd - openCosts;
           const widthUsd = Math.max(wPut, wCall);
           if (creditUsd <= 0 || creditUsd / widthUsd < Math.max(cfg.minCreditWidth, 0.14)) continue;
           const base = { underlying, expiry, shortPut, longPut, shortCall, longCall };
           const fair = condorFairValue(base, spot, yearsToExpiry, volScale);
           // Reserve half the exit spread: closing crosses the touch again.
-          const exitSpread = 0.5 * ((shortPut.askUsd - shortPut.bidUsd) + (longPut.askUsd - longPut.bidUsd)
-            + (shortCall.askUsd - shortCall.bidUsd) + (longCall.askUsd - longCall.bidUsd));
+          const exitSpread = 0.5 * legs4.reduce((a, l) => a + penalty(l) + fee(l), 0); // held to deadline mark unless TP/SL
           const edgeUsd = creditUsd - fair - exitSpread;
           const maxLossUsd = widthUsd - creditUsd;
           if (edgeUsd <= 0 || maxLossUsd <= 0) continue;

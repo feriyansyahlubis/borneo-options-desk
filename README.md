@@ -14,7 +14,8 @@ ranked by MPPM γ=10). Paper trading only — no real money moves.
 At race start Deribit BTC/ETH implied vol (DVOL ≈ 62–68) sat far above
 recent realized vol (72h RV ≈ 37–41). The bot sells that premium with
 **iron condors** (vertical credit spreads on both sides) on Deribit
-BTC_USDC / ETH_USDC options expiring ~10 days out:
+BTC_USDC / ETH_USDC options searched across expiries 6–35 days out (far-dated far-OTM spreads
+win when skew is steep and spreads are tight):
 
 - Strikes picked by **expected value**, not fixed deltas: every candidate
   spread is scored by `edge / maxLoss`, where
@@ -28,7 +29,9 @@ BTC_USDC / ETH_USDC options expiring ~10 days out:
   back before longs are sold on exit, so the book is never naked:
   worst case per condor is `width − credit`, budgeted at ≤3.2% of
   equity (BTC) and ≤2.4% (ETH).
-- Quality gates: credit/width ≥ 0.12, per-leg spread ≤ 40% of mid,
+- Quality gates: credit/width ≥ 0.14, per-leg spread ≤ 9.5% of mid (venue refuses >10%,
+  and >5% pays 10% of spread beyond touch — both netted into EV along
+  with Deribit's 0.03%-of-coin-value fee capped at 12.5% of premium),
   open interest floor, and the IV/RV regime gate (only sell premium
   when IV ≥ 1.2× 72h realized vol).
 - Exits: take profit at 55% of credit captured, stop at 1.8× credit

@@ -212,14 +212,16 @@ async function main(): Promise<void> {
     const m = markets[cur];
     const ratio = m.rv72h ? m.ivAtm / m.rv72h : 0;
     if (ratio < cfg.minIvRvRatio) { log(`${cur}: IV/RV ${ratio.toFixed(2)} < ${cfg.minIvRvRatio}; premium not rich enough`); continue; }
-    // Prefer the expiry 6-14 days out (theta without expiry gamma).
-    const expiries = [...m.expiryYears.entries()]
-      .filter(([, y]) => y >= 6 / 365 && y <= 16 / 365)
-      .sort((a, b) => Math.abs(a[1] - 10 / 365) - Math.abs(b[1] - 10 / 365));
-    if (!expiries.length) { log(`${cur}: no suitable expiry`); continue; }
-    const [expiry, years] = expiries[0];
-    const condor = selectCondorEV(cur, expiry, m.spot, years, m.chains.get(expiry) || [], cfg, m.rv72h, m.ivAtm);
-    if (!condor) { log(`${cur}: no condor passed gates (${expiry})`); continue; }
+    // Search every expiry 6-35 days out; far-dated far-OTM spreads can
+    // carry the best edge per max-loss when skew is steep and spreads
+    // are tight, while near expiries win when theta is rich.
+    let condor = null; let expiry = "";
+    for (const [exp, years] of m.expiryYears) {
+      if (years < 6 / 365 || years > 35 / 365) continue;
+      const c = selectCondorEV(cur, exp, m.spot, years, m.chains.get(exp) || [], cfg, m.rv72h, m.ivAtm);
+      if (c && (!condor || c.score > condor.score)) { condor = c; expiry = exp; }
+    }
+    if (!condor) { log(`${cur}: no condor passed EV gates on any expiry`); continue; }
     const frac = cur === "BTC" ? cfg.maxLossFracBtc : cfg.maxLossFracEth;
     const qty = sizeCondor(condor, equity, frac, QTY_INC[cur]);
     log(`PLAN ${cur} ${expiry} qty=${qty} credit/unit=${condor.creditUsd.toFixed(2)} width=${condor.widthUsd} maxLoss/unit=${condor.maxLossUsd.toFixed(2)} creditTotal=${(condor.creditUsd * qty).toFixed(2)} netDelta=${condor.netDelta.toFixed(3)} edge/unit=${condor.edgeUsd.toFixed(2)} score=${condor.score.toFixed(3)} strikes P${condor.longPut.strike}/${condor.shortPut.strike} C${condor.shortCall.strike}/${condor.longCall.strike}`);
