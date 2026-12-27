@@ -146,6 +146,7 @@ export interface BotState {
   bankedSplit: string;
   stoppedSplit: string;
   condors: Record<string, { expiry: string; qty: number; creditUsd: number; openedAt: string; legs: string[] }>;
+  pending: Record<string, { expiry: string; qty: number; creditUsd: number; openedAt: string; legs: string[]; sides: Record<string, "buy" | "sell"> }>;
   lastTick: string;
   fillsSeen: number;
 }
@@ -154,7 +155,7 @@ export function loadState(path: string): BotState {
   if (existsSync(path)) {
     try { return JSON.parse(readFileSync(path, "utf8")); } catch { /* fall through */ }
   }
-  return { counter: 0, split: "", splitStartEquity: 0, bankedSplit: "", stoppedSplit: "", condors: {}, lastTick: "", fillsSeen: 0 };
+  return { counter: 0, split: "", splitStartEquity: 0, bankedSplit: "", stoppedSplit: "", condors: {}, pending: {}, lastTick: "", fillsSeen: 0 };
 }
 
 export function saveState(path: string, state: BotState): void {

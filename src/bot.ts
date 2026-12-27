@@ -60,7 +60,7 @@ class Trader {
       else throw e;
     }
     let order = resp.order || resp;
-    for (let i = 0; i < 10 && (order.status === "accepted" || order.status === "partially_filled"); i++) {
+    for (let i = 0; i < 25 && (order.status === "accepted" || order.status === "partially_filled"); i++) { // up to ~75s: some legs fill slowly
       await sleep(3000);
       const r = await this.venue.getOrder(order.id).catch(() => null);
       if (r) order = r.order || r;
@@ -143,7 +143,7 @@ async function main(): Promise<void> {
       log(`CLOSE (${why}) ${side} ${qty} ${p.symbol}`);
       await trader.leg(p.symbol, side as "buy" | "sell", qty, px, cur);
     }
-    state.condors = {};
+    state.condors = {}; state.pending = {};
   };
 
   // --- hard guards first ---
@@ -166,6 +166,34 @@ async function main(): Promise<void> {
   }
   if (state.bankedSplit === split || state.stoppedSplit === split) {
     log("split already banked/stopped; sitting out"); saveState(STATE_PATH, state); return;
+  }
+
+  // --- complete any partially-filled condor first (never leave a
+  // half-built structure: missing legs are placed at fresh touch) ---
+  state.pending = state.pending || {};
+  for (const [cur, rec] of Object.entries(state.pending)) {
+    const m = markets[cur];
+    const legs = [...m.chains.values()].flat();
+    let done = true;
+    for (const sym of rec.legs) {
+      const held = posBySymbol.get(sym);
+      const want = rec.sides[sym] === "buy" ? rec.qty : -rec.qty;
+      if (held && Math.abs(Number(held.qty) - want) < 1e-9) continue;
+      const leg = legs.find((l) => l.symbol === sym);
+      if (!leg) { log(`pending ${cur} ${sym}: no quote`); done = false; continue; }
+      const side = rec.sides[sym];
+      const px = side === "buy" ? leg.askUsd : leg.bidUsd;
+      log(`COMPLETE pending ${cur}: ${side} ${rec.qty} ${sym}`);
+      const order = await trader.leg(sym, side, rec.qty, px, cur);
+      if (Number(order.filled_qty) < rec.qty * 0.99) done = false;
+    }
+    if (done) {
+      state.condors[cur] = { expiry: rec.expiry, qty: rec.qty, creditUsd: rec.creditUsd, openedAt: rec.openedAt, legs: rec.legs };
+      delete state.pending[cur];
+      log(`pending ${cur} completed -> condor active`);
+    }
+    saveState(STATE_PATH, state);
+    return;
   }
 
   // --- manage open condors: TP / SL / breach, from live marks ---
@@ -226,12 +254,20 @@ async function main(): Promise<void> {
     const qty = sizeCondor(condor, equity, frac, QTY_INC[cur]);
     log(`PLAN ${cur} ${expiry} qty=${qty} credit/unit=${condor.creditUsd.toFixed(2)} width=${condor.widthUsd} maxLoss/unit=${condor.maxLossUsd.toFixed(2)} creditTotal=${(condor.creditUsd * qty).toFixed(2)} netDelta=${condor.netDelta.toFixed(3)} edge/unit=${condor.edgeUsd.toFixed(2)} score=${condor.score.toFixed(3)} strikes P${condor.longPut.strike}/${condor.shortPut.strike} C${condor.shortCall.strike}/${condor.longCall.strike}`);
     if (qty <= 0) continue;
+    state.pending = state.pending || {};
+    state.pending[cur] = {
+      expiry, qty, creditUsd: condor.creditUsd, openedAt: now.toISOString(),
+      legs: [condor.longPut.symbol, condor.shortPut.symbol, condor.shortCall.symbol, condor.longCall.symbol],
+      sides: { [condor.longPut.symbol]: "buy", [condor.shortPut.symbol]: "sell", [condor.shortCall.symbol]: "sell", [condor.longCall.symbol]: "buy" },
+    };
+    saveState(STATE_PATH, state);
     let allFilled = true;
     for (const { leg, side, px } of condorLegs(condor, cfg.limitAggression).open) {
       const order = await trader.leg(leg.symbol, side, qty, px, cur);
       if (!DRY && Number(order.filled_qty) < qty * 0.99) { allFilled = false; log(`leg ${leg.symbol} not fully filled; stopping open sequence`); break; }
     }
     if (allFilled && !DRY) {
+      delete state.pending[cur];
       state.condors[cur] = {
         expiry, qty, creditUsd: condor.creditUsd, openedAt: now.toISOString(),
         legs: [condor.longPut.symbol, condor.shortPut.symbol, condor.shortCall.symbol, condor.longCall.symbol],
